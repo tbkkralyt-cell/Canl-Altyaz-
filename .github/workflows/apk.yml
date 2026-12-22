@@ -1,0 +1,266 @@
+name: APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.10.2" }
+      - name: Dosyaları oluştur
+        run: |
+          P=app/src/main/java/com/canli/altyazi
+          mkdir -p $P
+
+          cat > settings.gradle.kts <<'E'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include(":app")
+          E
+
+          cat > build.gradle.kts <<'E'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+          }
+          E
+
+          echo "android.useAndroidX=true" > gradle.properties
+
+          cat > app/build.gradle.kts <<'E'
+          plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
+          android {
+              namespace = "com.canli.altyazi"
+              compileSdk = 35
+              defaultConfig { applicationId = "com.canli.altyazi"; minSdk = 29; targetSdk = 35; versionCode = 1; versionName = "1.0" }
+              compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies { implementation("com.squareup.okhttp3:okhttp:4.12.0") }
+          E
+
+          cat > app/src/main/AndroidManifest.xml <<'E'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+            <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <application android:label="Canlı Altyazı" android:theme="@android:style/Theme.DeviceDefault">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".CaptionService" android:exported="false" android:foregroundServiceType="mediaProjection"/>
+            </application>
+          </manifest>
+          E
+
+          cat > $P/MainActivity.kt <<'E'
+          package com.canli.altyazi
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.media.projection.MediaProjectionManager
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.text.InputType
+          import android.widget.*
+
+          class MainActivity : Activity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val prefs = getSharedPreferences("a", MODE_PRIVATE)
+                  val key = EditText(this).apply {
+                      hint = "Gemini API anahtarı"
+                      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                      setText(prefs.getString("key", ""))
+                  }
+                  val start = Button(this).apply { text = "Başlat" }
+                  val stop = Button(this).apply { text = "Durdur" }
+                  setContentView(LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(48, 160, 48, 48)
+                      addView(key); addView(start); addView(stop)
+                  })
+                  requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS), 1)
+                  start.setOnClickListener {
+                      val k = key.text.toString().trim()
+                      prefs.edit().putString("key", k).apply()
+                      when {
+                          k.isEmpty() -> toast("Anahtarı gir")
+                          !Settings.canDrawOverlays(this) -> startActivity(
+                              Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                          checkSelfPermission(Manifest.permission.RECORD_AUDIO) != 0 -> toast("Ses kaydı iznini ver")
+                          else -> startActivityForResult(
+                              getSystemService(MediaProjectionManager::class.java).createScreenCaptureIntent(), 2)
+                      }
+                  }
+                  stop.setOnClickListener { stopService(Intent(this, CaptionService::class.java)) }
+              }
+
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  if (requestCode == 2 && resultCode == RESULT_OK && data != null) {
+                      startForegroundService(Intent(this, CaptionService::class.java)
+                          .putExtra("code", resultCode).putExtra("data", data))
+                      toast("Şimdi YouTube'u aç")
+                  }
+              }
+
+              private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+          }
+          E
+
+          cat > $P/CaptionService.kt <<'E'
+          package com.canli.altyazi
+
+          import android.app.*
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.media.*
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.*
+          import android.util.Base64
+          import android.view.*
+          import android.widget.TextView
+          import okhttp3.*
+          import okio.ByteString
+          import org.json.JSONObject
+          import java.util.concurrent.TimeUnit
+          import kotlin.concurrent.thread
+
+          class CaptionService : Service() {
+              private val ui = Handler(Looper.getMainLooper())
+              private val client = OkHttpClient.Builder().pingInterval(20, TimeUnit.SECONDS).build()
+              @Volatile private var running = false
+              @Volatile private var ready = false
+              @Volatile private var socket: WebSocket? = null
+              private var projection: MediaProjection? = null
+              private var view: TextView? = null
+              private var line = ""
+              private val clear = Runnable { line = ""; view?.text = "" }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (running || intent == null) return START_NOT_STICKY
+                  getSystemService(NotificationManager::class.java).createNotificationChannel(
+                      NotificationChannel("c", "Altyazı", NotificationManager.IMPORTANCE_LOW))
+                  startForeground(1, Notification.Builder(this, "c").setContentTitle("Canlı altyazı açık")
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now).build())
+                  @Suppress("DEPRECATION")
+                  val data = intent.getParcelableExtra<Intent>("data")!!
+                  projection = getSystemService(MediaProjectionManager::class.java)
+                      .getMediaProjection(intent.getIntExtra("code", 0), data)
+                  projection?.registerCallback(object : MediaProjection.Callback() {
+                      override fun onStop() = stopSelf()
+                  }, ui)
+                  running = true
+                  showOverlay()
+                  connect()
+                  capture()
+                  return START_NOT_STICKY
+              }
+
+              private fun showOverlay() {
+                  view = TextView(this).apply {
+                      textSize = 20f
+                      setTextColor(Color.WHITE)
+                      setShadowLayer(8f, 0f, 0f, Color.BLACK)
+                      gravity = Gravity.CENTER
+                      setPadding(32, 0, 32, 0)
+                      text = "Bağlanıyor…"
+                  }
+                  val p = WindowManager.LayoutParams(-1, -2,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                      PixelFormat.TRANSLUCENT)
+                  p.gravity = Gravity.BOTTOM
+                  p.y = 60
+                  p.alpha = 0.8f
+                  getSystemService(WindowManager::class.java).addView(view, p)
+              }
+
+              private fun show(t: String) = ui.post {
+                  line += t
+                  if (line.length > 140) line = line.takeLast(110).substringAfter(' ')
+                  view?.text = line
+                  ui.removeCallbacks(clear)
+                  ui.postDelayed(clear, 6000)
+              }
+
+              private fun connect() {
+                  if (!running) return
+                  ready = false
+                  val key = getSharedPreferences("a", MODE_PRIVATE).getString("key", "")
+                  val url = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$key"
+                  socket = client.newWebSocket(Request.Builder().url(url).build(), object : WebSocketListener() {
+                      override fun onOpen(webSocket: WebSocket, response: Response) {
+                          webSocket.send("""{"setup":{"model":"models/gemini-4-live-translate","outputAudioTranscription":{},"generationConfig":{"responseModalities":["AUDIO"],"translationConfig":{"targetLanguageCode":"tr","echoTargetLanguage":false}}}}""")
+                      }
+                      override fun onMessage(webSocket: WebSocket, text: String) = handle(webSocket, text)
+                      override fun onMessage(webSocket: WebSocket, bytes: ByteString) = handle(webSocket, bytes.utf8())
+                      override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                          webSocket.close(1000, null)
+                          retry("Bağlantı kapandı: $reason")
+                      }
+                      override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) =
+                          retry("Bağlantı hatası: ${response?.code ?: t.message}")
+                  })
+              }
+
+              private fun handle(ws: WebSocket, msg: String) {
+                  val j = JSONObject(msg)
+                  if (j.has("setupComplete")) { ready = true; show("Hazır. ") }
+                  j.optJSONObject("serverContent")?.optJSONObject("outputTranscription")
+                      ?.optString("text")?.let { if (it.isNotEmpty()) show(it) }
+                  if (j.has("goAway")) ws.close(1000, "yenile")
+              }
+
+              private fun retry(why: String) {
+                  ready = false
+                  if (!running) return
+                  show("$why ")
+                  ui.postDelayed({ connect() }, 2000)
+              }
+
+              private fun capture() {
+                  val config = AudioPlaybackCaptureConfiguration.Builder(projection!!)
+                      .addMatchingUsage(AudioAttributes.USAGE_MEDIA).build()
+                  val format = AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                      .setSampleRate(16000).setChannelMask(AudioFormat.CHANNEL_IN_MONO).build()
+                  val recorder = AudioRecord.Builder().setAudioFormat(format)
+                      .setBufferSizeInBytes(32000).setAudioPlaybackCaptureConfig(config).build()
+                  recorder.startRecording()
+                  thread {
+                      val buf = ByteArray(3200)
+                      while (running) {
+                          val n = recorder.read(buf, 0, buf.size)
+                          if (n > 0 && ready) socket?.send(
+                              """{"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":"${Base64.encodeToString(buf, 0, n, Base64.NO_WRAP)}"}}}""")
+                      }
+                      recorder.stop()
+                      recorder.release()
+                  }
+              }
+
+              override fun onDestroy() {
+                  running = false
+                  ui.removeCallbacksAndMessages(null)
+                  socket?.close(1000, null)
+                  view?.let { getSystemService(WindowManager::class.java).removeView(it) }
+                  projection?.stop()
+              }
+          }
+          E
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with: { name: CanliAltyazi, path: app/build/outputs/apk/debug/app-debug.apk }
