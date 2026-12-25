@@ -240,7 +240,7 @@ jobs:
                   val url = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$key"
                   socket = client.newWebSocket(Request.Builder().url(url).build(), object : WebSocketListener() {
                       override fun onOpen(webSocket: WebSocket, response: Response) {
-                          webSocket.send("""{"setup":{"model":"models/gemini-4-live-translate","outputAudioTranscription":{},"generationConfig":{"responseModalities":["AUDIO"],"translationConfig":{"targetLanguageCode":"tr","echoTargetLanguage":false}}}}""")
+                          webSocket.send("""{"setup":{"model":"models/gemini-4-live-translate","outputAudioTranscription":{},"generationConfig":{"responseModalities":["AUDIO"],"translationConfig":{"targetLanguageCode":"tr","echoTargetLanguage":true}}}}""")
                       }
                       override fun onMessage(webSocket: WebSocket, text: String) = handle(webSocket, text)
                       override fun onMessage(webSocket: WebSocket, bytes: ByteString) = handle(webSocket, bytes.utf8())
