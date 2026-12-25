@@ -66,6 +66,8 @@ jobs:
           import android.Manifest
           import android.app.Activity
           import android.app.AlertDialog
+          import android.content.ClipData
+          import android.content.ClipboardManager
           import android.content.Intent
           import android.media.projection.MediaProjectionManager
           import android.net.Uri
@@ -126,9 +128,16 @@ jobs:
                   if (d.isEmpty()) { toast("Henüz kayıt yok"); return }
                   AlertDialog.Builder(this).setTitle("Geçmiş")
                       .setItems(d.map { it.name + "\n" + it.readText().take(40) }.toTypedArray()) { _, i ->
-                          AlertDialog.Builder(this).setTitle(d[i].name).setMessage(d[i].readText())
+                          val metin = d[i].readText()
+                          val pencere = AlertDialog.Builder(this).setTitle(d[i].name).setMessage(metin)
                               .setPositiveButton("Kapat", null)
+                              .setNeutralButton("Kopyala") { _, _ ->
+                                  getSystemService(ClipboardManager::class.java)
+                                      .setPrimaryClip(ClipData.newPlainText("altyazı", metin))
+                                  toast("Kopyalandı")
+                              }
                               .setNegativeButton("Sil") { _, _ -> d[i].delete() }.show()
+                          pencere.findViewById<TextView>(android.R.id.message)?.setTextIsSelectable(true)
                       }.show()
               }
 
