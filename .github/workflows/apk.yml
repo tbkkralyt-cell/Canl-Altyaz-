@@ -4,7 +4,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with: { distribution: temurin, java-version: "17" }
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: "8.10.2" }
@@ -125,4 +125,169 @@ jobs:
                   val d = File(filesDir, "gecmis").listFiles()?.sortedByDescending { it.name } ?: emptyList()
                   if (d.isEmpty()) { toast("Henüz kayıt yok"); return }
                   AlertDialog.Builder(this).setTitle("Geçmiş")
-                      .setItems(d.map { it.name + "\n
+                      .setItems(d.map { it.name + "\n" + it.readText().take(40) }.toTypedArray()) { _, i ->
+                          AlertDialog.Builder(this).setTitle(d[i].name).setMessage(d[i].readText())
+                              .setPositiveButton("Kapat", null)
+                              .setNegativeButton("Sil") { _, _ -> d[i].delete() }.show()
+                      }.show()
+              }
+
+              private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+          }
+          E
+                    cat > $P/CaptionService.kt <<'E'
+          package com.canli.altyazi
+
+          import android.app.*
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.media.*
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.*
+          import android.util.Base64
+          import android.view.*
+          import android.widget.TextView
+          import okhttp3.*
+          import okio.ByteString
+          import org.json.JSONObject
+          import java.io.File
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.concurrent.TimeUnit
+          import kotlin.concurrent.thread
+
+          class CaptionService : Service() {
+              private val ui = Handler(Looper.getMainLooper())
+              private val client = OkHttpClient.Builder().pingInterval(20, TimeUnit.SECONDS).build()
+              @Volatile private var running = false
+              @Volatile private var ready = false
+              @Volatile private var socket: WebSocket? = null
+              private var projection: MediaProjection? = null
+              private var view: TextView? = null
+              private var line = ""
+              private val clear = Runnable { line = ""; view?.text = "" }
+              private val kayit by lazy {
+                  File(File(filesDir, "gecmis").apply { mkdirs() },
+                      SimpleDateFormat("yyyy-MM-dd HH.mm.ss").format(Date()))
+              }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onTaskRemoved(rootIntent: Intent?) = stopSelf()
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (running || intent == null) return START_NOT_STICKY
+                  getSystemService(NotificationManager::class.java).createNotificationChannel(
+                      NotificationChannel("c", "Altyazı", NotificationManager.IMPORTANCE_LOW))
+                  startForeground(1, Notification.Builder(this, "c").setContentTitle("Canlı altyazı açık")
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now).build())
+                  @Suppress("DEPRECATION")
+                  val data = intent.getParcelableExtra<Intent>("data")!!
+                  projection = getSystemService(MediaProjectionManager::class.java)
+                      .getMediaProjection(intent.getIntExtra("code", 0), data)
+                  projection?.registerCallback(object : MediaProjection.Callback() {
+                      override fun onStop() = stopSelf()
+                  }, ui)
+                  running = true
+                  if (getSharedPreferences("a", MODE_PRIVATE).getBoolean("goster", true)) showOverlay()
+                  connect()
+                  capture()
+                  return START_NOT_STICKY
+              }
+
+              private fun showOverlay() {
+                  view = TextView(this).apply {
+                      textSize = 20f
+                      setTextColor(Color.WHITE)
+                      setShadowLayer(8f, 0f, 0f, Color.BLACK)
+                      gravity = Gravity.CENTER
+                      setPadding(32, 0, 32, 0)
+                      text = "Bağlanıyor…"
+                  }
+                  val p = WindowManager.LayoutParams(-1, -2,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                      PixelFormat.TRANSLUCENT)
+                  p.gravity = Gravity.BOTTOM
+                  p.y = 60
+                  p.alpha = 0.8f
+                  getSystemService(WindowManager::class.java).addView(view, p)
+              }
+
+              private fun show(t: String) = ui.post {
+                  line += t
+                  if (line.length > 140) line = line.takeLast(110).substringAfter(' ')
+                  view?.text = line
+                  ui.removeCallbacks(clear)
+                  ui.postDelayed(clear, 6000)
+              }
+
+              private fun connect() {
+                  if (!running) return
+                  ready = false
+                  val key = getSharedPreferences("a", MODE_PRIVATE).getString("key", "")
+                  val url = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$key"
+                  socket = client.newWebSocket(Request.Builder().url(url).build(), object : WebSocketListener() {
+                      override fun onOpen(webSocket: WebSocket, response: Response) {
+                          webSocket.send("""{"setup":{"model":"models/gemini-4-live-translate","outputAudioTranscription":{},"generationConfig":{"responseModalities":["AUDIO"],"translationConfig":{"targetLanguageCode":"tr","echoTargetLanguage":false}}}}""")
+                      }
+                      override fun onMessage(webSocket: WebSocket, text: String) = handle(webSocket, text)
+                      override fun onMessage(webSocket: WebSocket, bytes: ByteString) = handle(webSocket, bytes.utf8())
+                      override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                          webSocket.close(1000, null)
+                          retry("Bağlantı kapandı: $reason")
+                      }
+                      override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) =
+                          retry("Bağlantı hatası: ${response?.code ?: t.message}")
+                  })
+              }
+
+              private fun handle(ws: WebSocket, msg: String) {
+                  val j = JSONObject(msg)
+                  if (j.has("setupComplete")) { ready = true; show("Hazır. ") }
+                  j.optJSONObject("serverContent")?.optJSONObject("outputTranscription")
+                      ?.optString("text")?.let { if (it.isNotEmpty()) { kayit.appendText(it); show(it) } }
+                  if (j.has("goAway")) ws.close(1000, "yenile")
+              }
+
+              private fun retry(why: String) {
+                  ready = false
+                  if (!running) return
+                  show("$why ")
+                  ui.postDelayed({ connect() }, 2000)
+              }
+
+              private fun capture() {
+                  val config = AudioPlaybackCaptureConfiguration.Builder(projection!!)
+                      .addMatchingUsage(AudioAttributes.USAGE_MEDIA).build()
+                  val format = AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                      .setSampleRate(16000).setChannelMask(AudioFormat.CHANNEL_IN_MONO).build()
+                  val recorder = AudioRecord.Builder().setAudioFormat(format)
+                      .setBufferSizeInBytes(32000).setAudioPlaybackCaptureConfig(config).build()
+                  recorder.startRecording()
+                  thread {
+                      val buf = ByteArray(3200)
+                      while (running) {
+                          val n = recorder.read(buf, 0, buf.size)
+                          if (n > 0 && ready) socket?.send(
+                              """{"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":"${Base64.encodeToString(buf, 0, n, Base64.NO_WRAP)}"}}}""")
+                      }
+                      recorder.stop()
+                      recorder.release()
+                  }
+              }
+
+              override fun onDestroy() {
+                  running = false
+                  ui.removeCallbacksAndMessages(null)
+                  socket?.close(1000, null)
+                  view?.let { getSystemService(WindowManager::class.java).removeView(it) }
+                  projection?.stop()
+              }
+          }
+          E
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with: { name: CanliAltyazi, path: app/build/outputs/apk/debug/app-debug.apk }
